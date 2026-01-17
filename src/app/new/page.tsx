@@ -80,6 +80,78 @@ const createEmptyBatchItem = (): BatchDraftItem => {
   };
 };
 
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+  return typeof value === "object" && value !== null;
+};
+
+const coerceBatchCompletionPayload = (
+  value: unknown,
+): BatchCompletionPayload | null => {
+  if (!isRecord(value)) return null;
+  const record = value as Record<string, unknown>;
+  const batchId = typeof record.batch_id === "string" ? record.batch_id : null;
+  if (!batchId) return null;
+  const typeCandidate =
+    (typeof record.type === "string" && record.type) ||
+    (typeof record.event === "string" && record.event) ||
+    (typeof record.status === "string" && record.status);
+  if (!typeCandidate) return null;
+  const normalized = typeCandidate.toLowerCase();
+  const isCompletion =
+    normalized === "batch_completed" ||
+    normalized === "completed" ||
+    normalized === "batch.complete" ||
+    normalized === "batch-completed";
+  if (!isCompletion) return null;
+  const items = Array.isArray(record.items)
+    ? (record.items as BatchCompletionItem[])
+    : [];
+  const countValue =
+    typeof record.count === "number" ? record.count : items.length;
+  return {
+    type:
+      typeof record.type === "string"
+        ? (record.type as string)
+        : "batch_completed",
+    entity:
+      typeof record.entity === "string"
+        ? (record.entity as string)
+        : "shorturl",
+    batch_id: batchId,
+    count: countValue,
+    items,
+  };
+};
+
+const extractBatchCompletionPayload = (
+  message: unknown,
+): BatchCompletionPayload | null => {
+  const direct = coerceBatchCompletionPayload(message);
+  if (direct) return direct;
+  if (isRecord(message)) {
+    if (message.data) {
+      const dataMatch = coerceBatchCompletionPayload(message.data);
+      if (dataMatch) return dataMatch;
+    }
+    if (message.payload) {
+      const payloadMatch = coerceBatchCompletionPayload(message.payload);
+      if (payloadMatch) return payloadMatch;
+    }
+  }
+  return null;
+};
+
+const normalizeWsMessageData = async (
+  data: unknown,
+): Promise<string | null> => {
+  if (typeof data === "string") return data;
+  if (data instanceof Blob) return data.text();
+  if (data instanceof ArrayBuffer) {
+    return new TextDecoder().decode(new Uint8Array(data));
+  }
+  return null;
+};
+
 const getStoredAccessToken = (): string | null => {
   if (typeof window === "undefined") return null;
   return localStorage.getItem("access_token");
@@ -222,23 +294,57 @@ export default function NewLinkPage() {
         const socket = new WebSocket(wsUrl);
         wsRef.current = socket;
 
-        socket.onmessage = (event) => {
+        socket.onopen = () => {
+          console.log("WebSocket connection opened for channel:", channel);
+        };
+
+        socket.onmessage = async (event) => {
           try {
-            const payload = JSON.parse(event.data) as BatchCompletionPayload;
-            if (
-              payload?.type === "batch_completed" &&
-              payload.batch_id === batchId
-            ) {
-              setBatchCompletion(payload);
-              setBatchMeta((prev) =>
-                prev ? { ...prev, status: "completed" } : prev,
-              );
-              closeBatchSocket();
+            const rawText = await normalizeWsMessageData(event.data);
+            if (!rawText) {
+              console.warn("Unsupported websocket message payload", event.data);
+              return;
+            }
+
+            const raw = JSON.parse(rawText);
+            
+            // Ignore ws_ready messages
+            if (raw.type === "ws_ready") {
+              console.log("WebSocket ready, channel:", raw.channel);
+              return;
+            }
+            
+            // Try to extract batch completion payload
+            const completionPayload = extractBatchCompletionPayload(raw);
+            if (completionPayload) {
+              console.log("Received batch completion payload:", completionPayload);
+              
+              // Check if batch_id matches
+              if (completionPayload.batch_id === batchId) {
+                console.log("Batch ID matches, showing completion dialog");
+                setBatchCompletion(completionPayload);
+                setBatchMeta((prev) =>
+                  prev ? { ...prev, status: "completed" } : prev,
+                );
+                closeBatchSocket();
+                return;
+              } else {
+                console.warn(
+                  "Batch ID mismatch. Expected:",
+                  batchId,
+                  "Received:",
+                  completionPayload.batch_id,
+                );
+              }
+            } else {
+              console.warn("Received non-completion websocket message:", raw);
             }
           } catch (messageError) {
-            console.warn(
-              "Failed to parse batch websocket payload",
+            console.error(
+              "Failed to parse batch websocket payload:",
               messageError,
+              "Raw data:",
+              event.data,
             );
           }
         };
@@ -722,7 +828,7 @@ export default function NewLinkPage() {
                           </div>
                           <div>
                             <label className="block font-semibold text-gray-700">
-                              Title (optional)
+                              Title
                             </label>
                             <Input
                               type="text"
@@ -984,56 +1090,48 @@ export default function NewLinkPage() {
           </Card>
         </main>
         {batchCompletion && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-4">
-            <Card className="w-full max-w-3xl shadow-2xl">
-              <CardContent className="p-6 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="fixed right-4 top-4 z-50 w-full max-w-sm">
+            <Card className="border border-gray-200 bg-white/95 shadow-xl backdrop-blur">
+              <CardContent className="p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3">
                   <div>
-                    <div className="text-base font-semibold text-gray-900">
+                    <div className="text-sm font-semibold text-gray-900">
                       Batch completed
                     </div>
                     <div className="text-xs text-gray-500">
-                      Batch ID: {batchCompletion.batch_id}
-                    </div>
-                    <div className="text-xs text-gray-500">
-                      Items: {batchCompletion.count}
+                      {batchCompletion.count} item(s) ready
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Button variant="secondary" onClick={handleViewLinks}>
-                      View links
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      onClick={() => setBatchCompletion(null)}
-                    >
-                      Dismiss
-                    </Button>
-                  </div>
+                  <button
+                    type="button"
+                    className="text-xs text-gray-500 hover:text-gray-900"
+                    onClick={() => setBatchCompletion(null)}
+                  >
+                    Dismiss
+                  </button>
                 </div>
-                <p className="text-sm text-gray-600">
-                  We pushed the final payload through the websocket channel.
-                  Copy the short URLs below or head to the Links list.
-                </p>
-                <div className="max-h-72 overflow-y-auto border border-gray-200 rounded-md divide-y bg-white">
-                  {batchCompletion.items?.length ? (
-                    batchCompletion.items.map((item, index) => (
+                <div className="text-xs text-gray-500">
+                  Batch ID: {batchCompletion.batch_id}
+                </div>
+                {batchCompletion.items?.length ? (
+                  <div className="space-y-2">
+                    {batchCompletion.items.slice(0, 3).map((item, index) => (
                       <div
                         key={
                           item.short_code ??
                           item.alias ??
                           `${batchCompletion.batch_id}-${index}`
                         }
-                        className="p-3 space-y-1"
+                        className="rounded-md border border-gray-200 bg-gray-50 px-2 py-1"
                       >
-                        <div className="flex items-center justify-between gap-3 text-sm font-semibold text-gray-800">
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold text-gray-800">
                           <span className="truncate">
                             {item.alias ||
                               item.short_code ||
                               `Item ${index + 1}`}
                           </span>
                           {item.short_code && (
-                            <span className="text-xs text-gray-500">
+                            <span className="text-[10px] text-gray-500">
                               {item.short_code}
                             </span>
                           )}
@@ -1043,36 +1141,40 @@ export default function NewLinkPage() {
                             href={item.short_url}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-xs text-blue-600 underline break-all"
+                            className="text-[10px] text-blue-600 underline break-all"
                           >
                             {item.short_url}
                           </a>
                         )}
-                        {item.original_url && (
-                          <div className="text-xs text-gray-500 break-all">
-                            {item.original_url}
-                          </div>
-                        )}
                       </div>
-                    ))
-                  ) : (
-                    <div className="p-3 text-sm text-gray-500">
-                      No completion items were provided.
-                    </div>
-                  )}
-                </div>
-                <div className="flex flex-wrap justify-end gap-2">
+                    ))}
+                    {batchCompletion.items.length > 3 && (
+                      <div className="text-[10px] text-gray-500">
+                        +{batchCompletion.items.length - 3} more item(s)
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-xs text-gray-500">
+                    No completion items were provided.
+                  </div>
+                )}
+                <div className="flex justify-end gap-2 pt-1">
                   <Button
+                    size="sm"
                     variant="secondary"
+                    onClick={handleViewLinks}
+                  >
+                    View links
+                  </Button>
+                  <Button
+                    size="sm"
                     onClick={() => {
                       handleBatchReset();
                       setBatchCompletion(null);
                     }}
                   >
                     New batch
-                  </Button>
-                  <Button onClick={() => setBatchCompletion(null)}>
-                    Close
                   </Button>
                 </div>
               </CardContent>
